@@ -1,0 +1,385 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.CallbackTimers = void 0;
+exports.getProp = getProp;
+exports.hasProp = hasProp;
+exports.getLastValidPropEx = getLastValidPropEx;
+exports.safeFunction = safeFunction;
+exports.normalizeNumber = normalizeNumber;
+exports.normalizeMac = normalizeMac;
+exports.splitMacs = splitMacs;
+exports.splitAddresses = splitAddresses;
+exports.macsOverlap = macsOverlap;
+exports.redactUrl = redactUrl;
+exports.normalizedName = normalizedName;
+exports.normalizeName = normalizeName;
+exports.valType = valType;
+exports.isOn = isOn;
+exports.fullExtend = fullExtend;
+exports.dcs = dcs;
+exports.forEachObjSync = forEachObjSync;
+exports.parseXml = parseXml;
+exports.getJson = getJson;
+exports.getXml = getXml;
+/** Helper functions which were spread over `main.js`, `lib/devices.js` and `lib/deflections.js` */
+const node_http_1 = require("node:http");
+const xml2js_1 = require("xml2js");
+/** Milliseconds until the download of an XML file of the box is given up */
+const HTTP_TIMEOUT = 10_000;
+/** Extracts an attribute from an object by a path like `attr1.attr2.subAttr3` */
+function getProp(obj, propString) {
+    if (!obj) {
+        return undefined;
+    }
+    let current = obj;
+    const ar = propString.split('.');
+    for (let i = 0; i < ar.length; i++) {
+        current = current[ar[i]];
+        if (current === undefined) {
+            return undefined;
+        }
+    }
+    return current;
+}
+/** Checks if an object has the attribute with the path `attr1.attr2.subAttr3` */
+function hasProp(obj, propString) {
+    return getProp(obj, propString) !== undefined;
+}
+/** Determines which part of the path `propString` does not exist in `obj` */
+function getLastValidPropEx(obj, propString) {
+    const empty = { obj: {}, invalidName: '', errPath: '' };
+    if (!obj) {
+        return empty;
+    }
+    let current = obj;
+    const ar = propString.split('.');
+    for (let i = 0; i < ar.length; i++) {
+        if (current[ar[i]] === undefined) {
+            return { obj: current, invalidName: ar[i], errPath: ar.slice(i).join('.') };
+        }
+        current = current[ar[i]];
+    }
+    return empty;
+}
+/**
+ * Returns the function `root.<path>` if it exists.
+ *
+ * The services of a Fritz!Box depend on model and firmware, so every action has to be treated as
+ * optional. If it does not exist, a function is returned which only calls the callback - this way
+ * the calling code does not need a check around every single action.
+ */
+function safeFunction(root, path, logger, log) {
+    const cb = getProp(root, path);
+    if (typeof cb === 'function') {
+        return cb;
+    }
+    if (log) {
+        const err = getLastValidPropEx(root, path);
+        const logFunction = typeof log === 'function' ? log : logger.debug.bind(logger);
+        logFunction(`${err.errPath} is not a function (${path})`);
+    }
+    return function (params, callback) {
+        const cb = typeof params === 'function' ? params : callback;
+        if (typeof cb === 'function') {
+            cb(null, {});
+        }
+        else {
+            logger.error(`${path} is not a function`);
+        }
+    };
+}
+/**
+ * Collection of the timers which `wrap()` created.
+ *
+ * The wrapped callback is called either by the answer of the Fritz!Box or by the timeout,
+ * whatever comes first. Without it a lost SOAP answer would stop the polling forever.
+ */
+class CallbackTimers {
+    timers = {};
+    /**
+     * Wraps `callback` so that it is called with the error `timeout` if the answer does not
+     * arrive within `timeout` milliseconds.
+     */
+    wrap(timeout, callback) {
+        const id = `${Date.now()}_${Math.round(Math.random() * 10000)}`;
+        let cb = callback;
+        this.timers[id] = setTimeout(() => {
+            delete this.timers[id];
+            const timeoutCb = cb;
+            cb = null;
+            timeoutCb?.('timeout', null);
+        }, timeout);
+        return (err, data) => {
+            if (this.timers[id]) {
+                clearTimeout(this.timers[id]);
+                delete this.timers[id];
+            }
+            cb?.(err, data);
+        };
+    }
+    /** Stops all pending timers - used on unload */
+    clearAll() {
+        Object.keys(this.timers).forEach(id => clearTimeout(this.timers[id]));
+        this.timers = {};
+    }
+}
+exports.CallbackTimers = CallbackTimers;
+/**
+ * Brings a phone number into the form in which it is stored in the phone book.
+ *
+ * This was a prototype extension of `String` in the JavaScript version.
+ */
+function normalizeNumber(number) {
+    return number.replace(/\+/g, '00').replace(/[^0-9*]/g, '');
+}
+/**
+ * Brings a MAC address into the form which the box uses: `AA:BB:CC:DD:EE:FF`. Lower case, dashes,
+ * dots or no separators at all are accepted; a text which is no MAC address is only trimmed.
+ */
+function normalizeMac(mac) {
+    const hex = mac.replace(/[^0-9a-fA-F]/g, '');
+    if (hex.length !== 12 || /[^0-9a-fA-F:\-.\s]/.test(mac)) {
+        return mac.trim();
+    }
+    return hex.toUpperCase().match(/../g).join(':');
+}
+/**
+ * The MAC addresses of a configured device, as written in the configuration. A device may have
+ * several, separated by comma or semicolon - e.g. a smartphone with a private Wi-Fi address,
+ * which differs from Wi-Fi to Wi-Fi.
+ */
+function splitMacs(macs) {
+    return macs
+        .split(/[,;]/)
+        .map(mac => mac.trim())
+        .filter(mac => mac);
+}
+/**
+ * Splits a list of MAC addresses, IP addresses and host names (separated by comma or semicolon) of
+ * the tab "Persons". MACs are returned as `AA:BB:CC:DD:EE:FF`, IPs and host names in lower case.
+ * A host name is the name of the device in the box (`NewHostName`); it cannot contain a colon, so a
+ * mistyped MAC or IPv6 address with colons is `invalid`.
+ */
+function splitAddresses(text) {
+    const result = { macs: [], ips: [], names: [], invalid: [] };
+    for (const address of splitMacs(text)) {
+        const hex = address.replace(/[^0-9a-fA-F]/g, '');
+        if (hex.length === 12 && !address.includes('::') && /^[0-9a-fA-F:\-.\s]+$/.test(address)) {
+            result.macs.push(normalizeMac(address));
+        }
+        else if (/^(\d{1,3})(\.\d{1,3}){3}$/.test(address) ||
+            // an IPv6 address needs a colon - otherwise a host name like "cafe" would be an IP
+            (/^[0-9a-fA-F:]+$/.test(address) && address.includes(':'))) {
+            result.ips.push(address.toLowerCase());
+        }
+        else if (!address.includes(':')) {
+            result.names.push(address.toLowerCase());
+        }
+        else {
+            result.invalid.push(address);
+        }
+    }
+    return result;
+}
+/** Whether both lists of MAC addresses have one address in common, independent of their spelling */
+function macsOverlap(macs1, macs2) {
+    const list = splitMacs(macs1).map(normalizeMac);
+    return splitMacs(macs2).some(mac => list.includes(normalizeMac(mac)));
+}
+/**
+ * Replaces the session ID in a URL of the box (`sid=`, `tr064sid=`), so that the URL can be logged.
+ * A session ID is a credential - it must never end up in a log, not even with level silly.
+ */
+function redactUrl(url) {
+    return url.replace(/([?&](?:sid|tr064sid)=)[^&#\s"]*/gi, '$1***');
+}
+const UMLAUTS = {
+    ä: 'ae',
+    ü: 'ue',
+    ö: 'oe',
+    Ä: 'Ae',
+    Ö: 'Oe',
+    Ü: 'Ue',
+    ß: 'ss',
+    ' ': '_',
+    '.': '_',
+};
+/** Makes an object ID out of a device name: umlauts are written out, space and dot become `_` */
+function normalizedName(name) {
+    return name.replace(/[äüöÄÖÜß .]/g, $0 => UMLAUTS[$0]);
+}
+/** Makes a name comparable for the phone book search: only lower case letters remain */
+function normalizeName(name) {
+    return name
+        .replace(/[äüöÄÖÜß]/g, p => UMLAUTS[p])
+        .toLowerCase()
+        .replace(/[^a-z]/g, '');
+}
+/**
+ * Converts a value into the type it looks like.
+ *
+ * The Fritz!Box delivers everything as a string, but the states of this adapter have always been
+ * created with the "real" type. Leading zeros are kept as string, so that phone numbers do not
+ * become numbers.
+ */
+function valType(val) {
+    switch (val) {
+        // fastest way for most states
+        case true:
+        case 'true':
+            return true;
+        case false:
+        case 'false':
+            return false;
+        case '0':
+            return 0;
+        case '1':
+            return 1;
+        case '2':
+            return 2;
+        case '3':
+            return 3;
+        case '4':
+            return 4;
+        case '5':
+            return 5;
+        case '6':
+            return 6;
+        case '7':
+            return 7;
+        case '8':
+            return 8;
+        case '9':
+            return 9;
+    }
+    const sVal = String(val);
+    if (sVal !== '0' && sVal.startsWith('0') && !sVal.startsWith('0.')) {
+        return sVal;
+    }
+    const number = parseInt(sVal, 10);
+    if (number.toString() === sVal) {
+        return number;
+    }
+    const float = parseFloat(sVal);
+    if (float.toString() === sVal) {
+        return float;
+    }
+    return val;
+}
+/** Whether a written value means "on": the texts "0", "false", "off" and "" are off like false and 0 */
+function isOn(val) {
+    if (typeof val === 'string') {
+        const text = val.trim().toLowerCase();
+        return text !== '' && text !== 'false' && text !== 'off' && Number(text) !== 0;
+    }
+    return !!val;
+}
+/** Copies all attributes of `from` into `dest`, sub-objects are copied recursively */
+function fullExtend(dest, from) {
+    Object.getOwnPropertyNames(from).forEach(name => {
+        if (typeof from[name] === 'object' && from[name] !== null) {
+            if (typeof dest[name] !== 'object' || dest[name] === null) {
+                dest[name] = {};
+            }
+            fullExtend(dest[name], from[name]);
+        }
+        else {
+            const destination = Object.getOwnPropertyDescriptor(from, name);
+            if (destination) {
+                Object.defineProperty(dest, name, destination);
+            }
+        }
+    });
+    return dest;
+}
+/** Builds the object ID `device.channel.state`. A leading dot makes the ID absolute */
+function dcs(deviceName, channelName, stateName) {
+    if (stateName === undefined) {
+        stateName = channelName;
+        channelName = '';
+    }
+    if (stateName[0] === '.') {
+        return stateName.substring(1);
+    }
+    return [deviceName, channelName, stateName].filter(t => t).join('.');
+}
+/**
+ * Works through `objects` one after the other. The next entry is only started when the callback
+ * of the previous one was called.
+ */
+function forEachObjSync(objects, func, readyCallback) {
+    const objs = objects.slice();
+    function doIt(ret) {
+        if (objs.length <= 0) {
+            if (typeof readyCallback === 'function') {
+                readyCallback(ret);
+            }
+            return;
+        }
+        func(objs.shift(), doIt);
+    }
+    doIt(-1);
+}
+/**
+ * Converts an XML document of the box into JSON. Tags are lower case, attributes are ignored and
+ * an element which occurs only once is an object, not an array.
+ */
+function parseXml(xml, cb) {
+    const parser = new xml2js_1.Parser({
+        explicitArray: false,
+        mergeAttrs: true,
+        normalizeTags: true,
+        ignoreAttrs: true,
+    });
+    parser.parseString(xml, (err, json) => cb(err, json));
+}
+/** Reads a JSON file of the box by `http` (e.g. the mesh list). `cb` is called exactly once */
+function getJson(url, cb) {
+    let finished = false;
+    const finish = (err, json) => {
+        if (!finished) {
+            finished = true;
+            cb(err, json);
+        }
+    };
+    const request = (0, node_http_1.get)(url, response => {
+        let data = '';
+        response.on('data', d => (data += d));
+        response.on('end', () => {
+            try {
+                finish(null, JSON.parse(data));
+            }
+            catch (err) {
+                finish(err);
+            }
+        });
+    });
+    request.setTimeout(HTTP_TIMEOUT, () => request.destroy(new Error(`no answer within ${HTTP_TIMEOUT} ms`)));
+    request.on('error', err => finish(err));
+    request.end();
+}
+/**
+ * Reads an XML file of the box by `http` and converts it into JSON. `cb` is called exactly once
+ *
+ * @param url the URL of the file
+ * @param cb called with the error or the converted file
+ * @param timeout milliseconds to wait for an answer
+ */
+function getXml(url, cb, timeout = HTTP_TIMEOUT) {
+    let finished = false;
+    const finish = (err, json) => {
+        if (!finished) {
+            finished = true;
+            cb(err, json);
+        }
+    };
+    const request = (0, node_http_1.get)(url, response => {
+        let data = '';
+        response.on('data', d => (data += d));
+        response.on('end', () => parseXml(data, finish));
+    });
+    request.setTimeout(timeout, () => request.destroy(new Error(`no answer within ${timeout} ms`)));
+    request.on('error', err => finish(err));
+    request.end();
+}
+//# sourceMappingURL=utils.js.map
